@@ -87,6 +87,7 @@ class ExtractionResult(BaseModel):
     llm_provider: str = "regex"
     document: InvoiceDocument
     issues: list[ValidationIssue] = Field(default_factory=list)
+    processing_notes: list[str] = Field(default_factory=list)
 
 
 class ReconciliationRow(BaseModel):

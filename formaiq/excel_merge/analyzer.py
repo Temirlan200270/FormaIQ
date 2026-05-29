@@ -4,6 +4,7 @@ import io
 from typing import Any
 
 from openpyxl import load_workbook
+from zipfile import BadZipFile
 from openpyxl.worksheet.worksheet import Worksheet
 
 from .mapping import (
@@ -263,7 +264,10 @@ def analyze_workbook(
     incoming_row_count: int | None = None,
 ) -> AnalysisResult:
     buffer = io.BytesIO(workbook_bytes)
-    workbook = load_workbook(buffer, read_only=False, data_only=False, keep_vba=True)
+    try:
+        workbook = load_workbook(buffer, read_only=False, data_only=False, keep_vba=True)
+    except (BadZipFile, KeyError, ValueError, OSError) as exc:
+        raise ValueError("Файл повреждён или не является корректным Excel (.xlsx/.xlsm).") from exc
 
     all_candidates: list[TableCandidate] = []
     warnings: list[str] = []

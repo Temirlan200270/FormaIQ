@@ -4,6 +4,8 @@ import base64
 import hashlib
 import html
 import io
+import os
+import shutil
 from decimal import Decimal
 from typing import Any
 
@@ -12,6 +14,7 @@ import streamlit as st
 from dotenv import load_dotenv
 from PIL import Image
 
+from formaiq.errors import FormaIQError, LLMExtractionError, PoorTextQualityError
 from formaiq.excel_merge import analyze_workbook, build_insert_plan, fill_workbook_copy
 from formaiq.excel_merge.mapping import MERGE_WRITABLE_FIELDS
 from formaiq.excel_merge.models import InsertPlan, TableCandidate
@@ -25,11 +28,13 @@ from formaiq.export import (
 from formaiq.extraction import extract_text, pdf_page_count, render_pdf_page
 from formaiq.llm import configured_providers, extract_invoice, provider_is_configured
 from formaiq.reconciliation import reconcile_documents
-from formaiq.schemas import ExtractionResult, InvoiceDocument, InvoiceItem
-from formaiq.validation import money, validate_invoice
+from formaiq.schemas import ExtractionResult, InvoiceDocument, InvoiceItem, ValidationIssue
+from formaiq.secrets import bootstrap_secrets
+from formaiq.validation import has_blocking_download_issues, money, validate_invoice
 
 
 load_dotenv()
+bootstrap_secrets()
 
 st.set_page_config(page_title="FormaIQ", page_icon="FI", layout="wide")
 
@@ -62,6 +67,9 @@ PROVIDER_LABELS = {
     "gemini": "Gemini",
     "regex": "Локальный тестовый парсер",
 }
+
+UPLOAD_MAX_BYTES = 15 * 1024 * 1024
+MERGE_TEMPLATE_MAX_BYTES = 15 * 1024 * 1024
 
 
 def file_hash(data: bytes) -> str:
@@ -156,18 +164,49 @@ def render_zoomable_image(image: Image.Image, zoom_percent: int, height: int = 7
     )
 
 
+def ensure_upload_size(data: bytes, *, label: str = "файла") -> None:
+    if len(data) > UPLOAD_MAX_BYTES:
+        limit_mb = UPLOAD_MAX_BYTES // (1024 * 1024)
+        raise ValueError(f"Размер {label} превышает лимит {limit_mb} МБ.")
+
+
 def process_file(file_name: str, file_type: str, data: bytes, provider: str) -> ExtractionResult:
+    ensure_upload_size(data)
     extracted = extract_text(file_name, data)
-    document = extract_invoice(extracted.text, provider=provider)
+    processing_notes: list[str] = []
+
+    if extracted.ocr_lang_warning:
+        processing_notes.append(extracted.ocr_lang_warning)
+
+    if extracted.quality == "poor" and provider != "regex":
+        raise PoorTextQualityError(
+            "Текст документа слишком слабый для надёжного распознавания. "
+            "Загрузите скан с большим разрешением, проверьте OCR/Tesseract или выберите другой файл."
+        )
+    if extracted.quality == "weak":
+        processing_notes.append("Низкое качество текста — проверьте строки счёта вручную.")
+
+    document, provider_used = extract_invoice(extracted.text, provider=provider)
+
     issues = validate_invoice(document)
+    processing_notes.extend(document.notes)
     return ExtractionResult(
         file_name=file_name,
         extraction_method=extracted.method,
         text_quality=extracted.quality,
-        llm_provider=provider,
+        llm_provider=provider_used,
         document=document,
         issues=issues,
+        processing_notes=processing_notes,
     )
+
+
+def format_user_error(exc: Exception) -> str:
+    if isinstance(exc, FormaIQError):
+        return exc.user_message
+    if isinstance(exc, ValueError):
+        return str(exc)
+    return f"Не удалось обработать файл: {exc}"
 
 
 def selected_provider() -> str:
@@ -315,9 +354,6 @@ MERGE_FIELD_LABELS: dict[str, str] = {
 }
 
 
-MERGE_TEMPLATE_MAX_BYTES = 15 * 1024 * 1024
-
-
 def clear_merge_cache() -> None:
     for key in ("last_merge_state_key", "merged_file_bytes", "merged_file_warnings"):
         st.session_state.pop(key, None)
@@ -362,7 +398,11 @@ def render_mapping_controls(candidate: TableCandidate, key_prefix: str) -> dict[
     return custom_mapping
 
 
-def render_excel_merge_section(export_df: pd.DataFrame, source_file_name: str) -> None:
+def render_excel_merge_section(
+    export_df: pd.DataFrame,
+    source_file_name: str,
+    edited_issues: list[ValidationIssue] | None = None,
+) -> None:
     st.subheader("Заполнить ваш Excel")
     st.caption(
         "Загрузите существующий файл. FormaIQ сохранит строки, которые уже есть в таблице, "
@@ -394,10 +434,14 @@ def render_excel_merge_section(export_df: pd.DataFrame, source_file_name: str) -
         st.session_state.merge_target_key = target_key
         st.session_state.merge_target_bytes = target_bytes
         st.session_state.merge_target_name = target.name
-        st.session_state.merge_analysis = analyze_workbook(
-            target_bytes,
-            incoming_row_count=len(export_df),
-        )
+        try:
+            st.session_state.merge_analysis = analyze_workbook(
+                target_bytes,
+                incoming_row_count=len(export_df),
+            )
+        except ValueError as exc:
+            st.error(str(exc))
+            return
 
     analysis = st.session_state.get("merge_analysis")
     target_bytes = st.session_state.get("merge_target_bytes")
@@ -510,6 +554,10 @@ def render_excel_merge_section(export_df: pd.DataFrame, source_file_name: str) -
             for warning in runtime_warnings:
                 st.write(f"• {warning}")
 
+    merge_download_blocked = bool(edited_issues and has_blocking_download_issues(edited_issues))
+    if merge_download_blocked:
+        st.warning("Исправьте ошибки математики строк перед заполнением шаблона Excel.")
+
     st.download_button(
         "Скачать заполненный файл",
         data=filled_bytes,
@@ -517,6 +565,7 @@ def render_excel_merge_section(export_df: pd.DataFrame, source_file_name: str) -
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         use_container_width=True,
         key="merge_download_filled",
+        disabled=merge_download_blocked,
     )
 
 
@@ -585,13 +634,19 @@ def render_result_editor(result: ExtractionResult, preview: dict[str, Any] | Non
         render_payment_total_block(edited_document)
         render_validation_summary(edited_document, edited_issues)
 
+        for note in result.processing_notes:
+            st.warning(note)
+
         if edited_issues:
             st.caption("💡 Для сверки расхождений откройте вкладку 'Оригинал'.")
 
         st.divider()
 
+        download_blocked = has_blocking_download_issues(edited_issues)
         if display_df.empty or not edited_document.items:
             st.warning("Таблица пуста. Добавьте хотя бы одну строку для скачивания.")
+        elif download_blocked:
+            st.warning("Исправьте ошибки математики строк перед скачиванием Excel.")
         else:
             download_col, _spacer = st.columns([1, 1])
             with download_col:
@@ -608,10 +663,18 @@ def render_result_editor(result: ExtractionResult, preview: dict[str, Any] | Non
             render_excel_merge_section(
                 display_df,
                 result.file_name,
+                edited_issues,
             )
 
     with tab_original:
         render_document_preview(preview)
+
+
+def render_service_health() -> None:
+    openai_status = "настроен" if provider_is_configured("openai") else "нет ключа"
+    gemini_status = "настроен" if provider_is_configured("gemini") else "нет ключа"
+    tesseract_status = "доступен" if shutil.which("tesseract") or os.getenv("TESSERACT_CMD") else "не найден"
+    st.caption(f"OpenAI: {openai_status} · Gemini: {gemini_status} · OCR: {tesseract_status}")
 
 
 def render_technical_log(result: ExtractionResult | None) -> None:
@@ -624,6 +687,10 @@ def render_technical_log(result: ExtractionResult | None) -> None:
         st.write(f"Извлечение: {result.extraction_method}")
         st.write(f"Качество текста: {result.text_quality}")
         st.write(f"Проблем математики: {len(result.issues)}")
+        if result.processing_notes:
+            st.write("Заметки обработки:")
+            for note in result.processing_notes:
+                st.write(f"• {note}")
 
 
 def run_invoice_flow(uploaded, provider: str, force: bool) -> None:
@@ -639,6 +706,12 @@ def run_invoice_flow(uploaded, provider: str, force: bool) -> None:
         )
         return
 
+    try:
+        ensure_upload_size(uploaded.getvalue(), label="счёта")
+    except ValueError as exc:
+        st.error(str(exc))
+        return
+
     data = uploaded.getvalue()
     current_key = f"{file_hash(data)}:{provider}"
 
@@ -651,7 +724,7 @@ def run_invoice_flow(uploaded, provider: str, force: bool) -> None:
                 st.session_state.invoice_result = process_file(uploaded.name, uploaded.type or "", data, provider)
                 st.session_state.invoice_processing_key = current_key
             except Exception as exc:
-                st.error(f"Не удалось обработать файл: {exc}")
+                st.error(format_user_error(exc))
                 return
 
     result: ExtractionResult | None = st.session_state.get("invoice_result")
@@ -667,17 +740,42 @@ def render_reconciliation_tab(provider: str) -> None:
 
     tolerance = st.number_input("Допустимое расхождение", min_value=0.0, value=0.01, step=0.01, format="%.2f")
 
-    if first and second and st.button("Сверить документы", type="primary", use_container_width=True):
-        with st.spinner("Извлекаю оба документа и сравниваю строки..."):
-            try:
-                first_result = process_file(first.name, first.type or "", first.getvalue(), provider)
-                second_result = process_file(second.name, second.type or "", second.getvalue(), provider)
-                rows = reconcile_documents(first_result.document, second_result.document, tolerance=Decimal(str(tolerance)))
-                st.session_state.reconciliation = rows
-            except Exception as exc:
-                st.error(f"Не удалось выполнить сверку: {exc}")
+    if not (first and second):
+        return
 
-    rows = st.session_state.get("reconciliation")
+    try:
+        ensure_upload_size(first.getvalue(), label="первого отчёта")
+        ensure_upload_size(second.getvalue(), label="второго отчёта")
+    except ValueError as exc:
+        st.error(str(exc))
+        return
+
+    reconciliation_key = (
+        f"{file_hash(first.getvalue())}:{file_hash(second.getvalue())}:{provider}:{tolerance}"
+    )
+    cached_key = st.session_state.get("reconciliation_key")
+    cache_hit = cached_key == reconciliation_key and st.session_state.get("reconciliation")
+
+    if st.button("Сверить документы", type="primary", use_container_width=True):
+        if cache_hit:
+            st.info("Результаты сверки актуальны — повторный запрос к API не выполнялся.")
+        else:
+            with st.spinner("Извлекаю оба документа и сравниваю строки..."):
+                try:
+                    first_result = process_file(first.name, first.type or "", first.getvalue(), provider)
+                    second_result = process_file(second.name, second.type or "", second.getvalue(), provider)
+                    rows = reconcile_documents(
+                        first_result.document,
+                        second_result.document,
+                        tolerance=Decimal(str(tolerance)),
+                    )
+                    st.session_state.reconciliation = rows
+                    st.session_state.reconciliation_key = reconciliation_key
+                except Exception as exc:
+                    st.error(format_user_error(exc))
+                    return
+
+    rows = st.session_state.get("reconciliation") if cache_hit or cached_key == reconciliation_key else None
     if not rows:
         return
 
@@ -715,8 +813,10 @@ with st.sidebar:
         force_rerun = st.button("Распознать заново", use_container_width=True)
 
     st.divider()
+    render_service_health()
+    st.divider()
     render_technical_log(st.session_state.get("invoice_result"))
-    st.caption("Для сравнения OpenAI и Gemini задайте оба ключа в `.env`.")
+    st.caption("Для сравнения OpenAI и Gemini задайте оба ключа в Secrets или `.env`.")
     st.caption("Безопасность: файлы обрабатываются в памяти сервера и не сохраняются в постоянное хранилище.")
 
 

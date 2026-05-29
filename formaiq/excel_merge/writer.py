@@ -5,6 +5,7 @@ from decimal import Decimal
 
 import pandas as pd
 from openpyxl import Workbook, load_workbook
+from zipfile import BadZipFile
 from openpyxl.worksheet.worksheet import Worksheet
 
 from formaiq.export import INVOICE_UI_COLUMNS_REVERSE
@@ -123,7 +124,9 @@ def _write_into_sheet(sheet: Worksheet, df: pd.DataFrame, plan: InsertPlan) -> l
                 allow_formula_fill=use_formula_template,
             )
 
-    if total_rows > rows_to_write and plan.footer_row is None:
+    if total_rows > 0 and rows_to_write == 0:
+        warnings.append("Не удалось записать ни одной строки в шаблон — проверьте сопоставление колонок.")
+    elif total_rows > rows_to_write and plan.footer_row is None:
         warnings.append(
             f"Записано {rows_to_write} из {total_rows} строк (лимит {plan.max_data_rows} без подвала)."
         )
@@ -137,7 +140,10 @@ def fill_workbook_copy(
     plan: InsertPlan,
 ) -> tuple[bytes, list[str]]:
     buffer = io.BytesIO(workbook_bytes)
-    workbook = load_workbook(buffer, read_only=False, data_only=False, keep_vba=True)
+    try:
+        workbook = load_workbook(buffer, read_only=False, data_only=False, keep_vba=True)
+    except (BadZipFile, KeyError, ValueError, OSError) as exc:
+        raise ValueError("Файл повреждён или не является корректным Excel (.xlsx/.xlsm).") from exc
     runtime_warnings: list[str] = list(plan.warnings)
 
     if plan.use_fallback_sheet:

@@ -57,3 +57,7 @@ def validate_invoice(document: InvoiceDocument, tolerance: Decimal = Decimal("0.
         )
 
     return issues
+
+
+def has_blocking_download_issues(issues: list[ValidationIssue]) -> bool:
+    return any(issue.severity == "error" for issue in issues)

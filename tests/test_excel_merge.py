@@ -147,6 +147,11 @@ class ExcelMergeTests(unittest.TestCase):
         self.assertTrue(any("SUM" in warning for warning in warnings))
         workbook.close()
 
+    def test_analyze_workbook_rejects_corrupt_file(self) -> None:
+        with self.assertRaises(ValueError) as ctx:
+            analyze_workbook(b"not-an-xlsx-file")
+        self.assertIn("повреждён", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 import pdfplumber
 import pytesseract
-from pytesseract import TesseractNotFoundError
+from pytesseract import TesseractError, TesseractNotFoundError
 from PIL import Image
 
 
@@ -16,6 +16,7 @@ class TextExtraction:
     text: str
     method: str
     quality: str
+    ocr_lang_warning: str | None = None
 
 
 KEYWORDS = (
@@ -31,6 +32,17 @@ KEYWORDS = (
     "сумма",
     "ндс",
     "vat",
+)
+
+OCR_LANG_ATTEMPTS: tuple[str, ...] = ("rus+eng+kaz", "rus+eng")
+OCR_LANG_FALLBACK_WARNING = (
+    "Казахский языковой пакет OCR недоступен — использованы только rus+eng."
+)
+TESSERACT_NOT_FOUND_MESSAGE = (
+    "Tesseract OCR не найден на сервере. Установите Tesseract или укажите путь в TESSERACT_CMD."
+)
+TESSERACT_LANG_FAILED_MESSAGE = (
+    "Не удалось распознать текст OCR. Проверьте языковые пакеты rus, eng и kaz."
 )
 
 
@@ -57,6 +69,53 @@ def text_quality(text: str) -> str:
     return "good"
 
 
+def _image_to_string(image: Image.Image, lang: str) -> str:
+    return pytesseract.image_to_string(image, lang=lang)
+
+
+def _ocr_image(image: Image.Image) -> tuple[str, str | None]:
+    last_lang_error: TesseractError | None = None
+    for index, lang in enumerate(OCR_LANG_ATTEMPTS):
+        try:
+            text = _image_to_string(image, lang)
+            warning = OCR_LANG_FALLBACK_WARNING if index > 0 else None
+            return text, warning
+        except TesseractNotFoundError as exc:
+            raise RuntimeError(TESSERACT_NOT_FOUND_MESSAGE) from exc
+        except TesseractError as exc:
+            last_lang_error = exc
+            if index < len(OCR_LANG_ATTEMPTS) - 1:
+                continue
+            raise RuntimeError(TESSERACT_LANG_FAILED_MESSAGE) from exc
+    if last_lang_error is not None:
+        raise RuntimeError(TESSERACT_LANG_FAILED_MESSAGE) from last_lang_error
+    return "", None
+
+
+def ocr_image(data: bytes) -> tuple[str, str | None]:
+    image = Image.open(io.BytesIO(data)).convert("RGB")
+    try:
+        return _ocr_image(image)
+    except TesseractNotFoundError as exc:
+        raise RuntimeError(TESSERACT_NOT_FOUND_MESSAGE) from exc
+
+
+def ocr_pdf(data: bytes, max_pages: int = 5) -> tuple[str, str | None]:
+    pages: list[str] = []
+    lang_warning: str | None = None
+    try:
+        with pdfplumber.open(io.BytesIO(data)) as pdf:
+            for page in pdf.pages[:max_pages]:
+                image = page.to_image(resolution=150).original.convert("RGB")
+                page_text, warning = _ocr_image(image)
+                pages.append(page_text)
+                if warning and not lang_warning:
+                    lang_warning = warning
+    except TesseractNotFoundError as exc:
+        raise RuntimeError(TESSERACT_NOT_FOUND_MESSAGE) from exc
+    return "\n\n".join(pages), lang_warning
+
+
 def extract_text(file_name: str, data: bytes) -> TextExtraction:
     configure_tesseract()
     suffix = file_name.lower().rsplit(".", 1)[-1]
@@ -67,12 +126,12 @@ def extract_text(file_name: str, data: bytes) -> TextExtraction:
         if quality in {"good", "weak"}:
             return TextExtraction(native, "pdfplumber", quality)
 
-        ocr = ocr_pdf(data)
-        return TextExtraction(ocr, "ocr_pdf", text_quality(ocr))
+        ocr_text, ocr_warning = ocr_pdf(data)
+        return TextExtraction(ocr_text, "ocr_pdf", text_quality(ocr_text), ocr_lang_warning=ocr_warning)
 
     if suffix in {"png", "jpg", "jpeg", "webp", "tif", "tiff"}:
-        ocr = ocr_image(data)
-        return TextExtraction(ocr, "ocr_image", text_quality(ocr))
+        ocr_text, ocr_warning = ocr_image(data)
+        return TextExtraction(ocr_text, "ocr_image", text_quality(ocr_text), ocr_lang_warning=ocr_warning)
 
     raise ValueError("Поддерживаются только PDF, PNG, JPG, JPEG, WEBP, TIF и TIFF.")
 
@@ -82,30 +141,6 @@ def extract_pdf_text(data: bytes, max_pages: int = 5) -> str:
     with pdfplumber.open(io.BytesIO(data)) as pdf:
         for page in pdf.pages[:max_pages]:
             pages.append(page.extract_text(x_tolerance=1, y_tolerance=3) or "")
-    return "\n\n".join(pages)
-
-
-def ocr_image(data: bytes) -> str:
-    image = Image.open(io.BytesIO(data)).convert("RGB")
-    try:
-        return pytesseract.image_to_string(image, lang="rus+eng+kaz")
-    except TesseractNotFoundError as exc:
-        raise RuntimeError(
-            "OCR недоступен: установите Tesseract OCR или укажите TESSERACT_CMD в .env."
-        ) from exc
-
-
-def ocr_pdf(data: bytes, max_pages: int = 5) -> str:
-    pages: list[str] = []
-    with pdfplumber.open(io.BytesIO(data)) as pdf:
-        for page in pdf.pages[:max_pages]:
-            image = page.to_image(resolution=150).original.convert("RGB")
-            try:
-                pages.append(pytesseract.image_to_string(image, lang="rus+eng+kaz"))
-            except TesseractNotFoundError as exc:
-                raise RuntimeError(
-                    "OCR недоступен: установите Tesseract OCR или укажите TESSERACT_CMD в .env."
-                ) from exc
     return "\n\n".join(pages)
 
 

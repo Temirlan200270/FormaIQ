@@ -82,16 +82,32 @@ TESSERACT_CMD=C:\Program Files\Tesseract-OCR\tesseract.exe
 
    Без них распознавание сканов упадёт с ошибкой при вызове Tesseract.
 
-3. В **Settings → Secrets** панели Streamlit Cloud задайте (без кавычек и лишних пробелов):
+3. В **Settings → Secrets** укажите **валидный TOML** (не формат `.env`):
 
-   ```text
-   OPENAI_API_KEY=sk-...
-   GEMINI_API_KEY=...
+   ```toml
+   OPENAI_API_KEY = "sk-..."
+   GEMINI_API_KEY = "AIza..."
+   OPENAI_MODEL = "gpt-4o-mini"
+   GEMINI_MODEL = "gemini-2.5-flash"
    ```
 
-   Опционально: `OPENAI_MODEL`, `GEMINI_MODEL`, `TESSERACT_CMD` (на Cloud обычно не нужен).
+   Ключи копируются в окружение при старте приложения. Опционально: `TESSERACT_CMD` (на Cloud обычно не нужен).
 
 4. Файл `.env` в репозиторий не коммитьте — он в `.gitignore`.
+
+5. Лимит загрузки счёта и шаблона Excel: **15 МБ**. После смены шаблона merge перезагрузите файл в блоке «Заполнить ваш Excel».
+
+## Надёжность
+
+- Secrets Streamlit Cloud → `os.environ` через `bootstrap_secrets()`.
+- OCR: `rus+eng+kaz`, при отсутствии `kaz` — откат на `rus+eng`.
+- LLM: таймаут **25 с** на запрос (до ~50 с с двумя retry), повтор при 429/503, запасной провайдер (OpenAI ↔ Gemini).
+- Пустой `items` от модели — ошибка с советом пересканировать документ.
+- OCR: `TesseractNotFoundError` не повторяется; откат языков только при `TesseractError`.
+- Сверка отчётов кэшируется по хешу двух файлов + провайдер + tolerance.
+- Слабый текст (`poor`) не отправляется в LLM; `weak` — с предупреждением.
+- Скачивание Excel блокируется при ошибках математики строк.
+- CI: GitHub Actions запускает `python -m unittest discover` на каждый push.
 
 ## Тесты
 
