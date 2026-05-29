@@ -215,7 +215,10 @@ def extract_with_gemini(text: str) -> InvoiceDocument:
         except ImportError as exc:
             raise RuntimeError("Gemini SDK не установлен. Выполните: pip install google-genai") from exc
 
-        client = genai.Client(api_key=_gemini_api_key())
+        client = genai.Client(
+            api_key=_gemini_api_key(),
+            http_options=types.HttpOptions(timeout=int(LLM_TIMEOUT_SECONDS * 1000)),
+        )
         response = client.models.generate_content(
             model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash"),
             contents=f"{SYSTEM_PROMPT}\n\nDocument text:\n{compact_text(text)}",

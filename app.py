@@ -14,7 +14,7 @@ import streamlit as st
 from dotenv import load_dotenv
 from PIL import Image
 
-from formaiq.errors import FormaIQError, LLMExtractionError, PoorTextQualityError
+from formaiq.errors import FormaIQError, PoorTextQualityError
 from formaiq.excel_merge import analyze_workbook, build_insert_plan, fill_workbook_copy
 from formaiq.excel_merge.mapping import MERGE_WRITABLE_FIELDS
 from formaiq.excel_merge.models import InsertPlan, TableCandidate
@@ -34,9 +34,9 @@ from formaiq.validation import has_blocking_download_issues, money, validate_inv
 
 
 load_dotenv()
-bootstrap_secrets()
 
 st.set_page_config(page_title="FormaIQ", page_icon="FI", layout="wide")
+bootstrap_secrets()
 
 st.markdown(
     """
@@ -47,9 +47,13 @@ st.markdown(
     [data-testid="stFileUploader"] {
         width: 100%;
     }
-    [data-testid="stFileUploaderDropzone"] {
-        min-height: 11rem;
-        padding: 1.25rem 1rem;
+    .upload-hero [data-testid="stFileUploaderDropzone"] {
+        min-height: min(70vh, 32rem);
+        padding: 1.5rem 1rem;
+    }
+    .upload-compact [data-testid="stFileUploaderDropzone"] {
+        min-height: 4.5rem;
+        padding: 0.75rem 1rem;
     }
     </style>
     """,
@@ -234,7 +238,9 @@ def format_user_error(exc: Exception) -> str:
 def selected_provider() -> str:
     real_configured = [provider for provider in ["openai", "gemini"] if provider_is_configured(provider)]
     options = real_configured or ["regex"]
-    default = real_configured[0] if len(real_configured) == 1 else configured_providers()[0]
+    default = real_configured[0] if real_configured else "regex"
+    if default not in options:
+        default = options[0]
     provider = st.radio(
         "Провайдер извлечения",
         options,
@@ -255,7 +261,7 @@ def selected_provider() -> str:
 def render_document_preview(preview: dict[str, Any] | None) -> None:
     st.subheader("Оригинал документа")
     if not preview:
-        st.info("Загрузите документ в боковой панели.")
+        st.info("Загрузите документ в зоне выше на главном экране.")
         return
 
     data = preview["data"]
@@ -540,6 +546,8 @@ def render_excel_merge_section(
     export_table = export_df.drop(columns=["status"], errors="ignore")
     table_hash = hashlib.sha256(export_table.to_json().encode()).hexdigest()
     merge_state_key = f"{target_key}_{table_hash}_{merge_plan_fingerprint(plan)}"
+    filled_bytes: bytes | None = None
+    runtime_warnings: list[str] = []
 
     if st.session_state.get("last_merge_state_key") != merge_state_key:
         with st.spinner("Интегрирую данные в ваш шаблон..."):
@@ -582,15 +590,16 @@ def render_excel_merge_section(
     if merge_download_blocked:
         st.warning("Исправьте ошибки математики строк перед заполнением шаблона Excel.")
 
-    st.download_button(
-        "Скачать заполненный файл",
-        data=filled_bytes,
-        file_name=f"{stem}_заполнен.xlsx",
-        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        use_container_width=True,
-        key="merge_download_filled",
-        disabled=merge_download_blocked,
-    )
+    if filled_bytes:
+        st.download_button(
+            "Скачать заполненный файл",
+            data=filled_bytes,
+            file_name=f"{stem}_заполнен.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            use_container_width=True,
+            key="merge_download_filled",
+            disabled=merge_download_blocked,
+        )
 
 
 def render_processing_notes(notes: list[str]) -> None:
@@ -727,25 +736,60 @@ def render_technical_log(result: ExtractionResult | None) -> None:
                 st.write(f"• {note}")
 
 
-def run_invoice_flow(provider: str, force: bool) -> None:
+def render_invoice_rerun_controls(provider: str) -> bool:
+    provider_label = PROVIDER_LABELS.get(provider, provider)
+    force = st.button(
+        f"Распознать заново ({provider_label})",
+        use_container_width=False,
+        key="invoice_rerun_button",
+    )
+    last_provider = st.session_state.get("invoice_last_provider")
+    if last_provider and last_provider != provider:
+        st.caption(
+            f"Провайдер изменён на {provider_label}. Нажмите «Распознать заново», "
+            "чтобы перечитать документ с новой моделью."
+        )
+    st.session_state.invoice_last_provider = provider
+    return force
+
+
+def run_invoice_flow(provider: str) -> None:
+    force = bool(st.session_state.pop("invoice_force_rerun", False))
+    preview = st.session_state.get("invoice_preview")
+    cached_result: ExtractionResult | None = st.session_state.get("invoice_result")
+
+    if cached_result:
+        st.markdown('<div class="upload-compact">', unsafe_allow_html=True)
+    else:
+        st.markdown('<div class="upload-hero">', unsafe_allow_html=True)
+
     uploaded = st.file_uploader(
         "Перетащите PDF или изображение счёта сюда или нажмите «Обзор файлов»",
         type=INVOICE_UPLOAD_TYPES,
         key="main_invoice_uploader",
         max_upload_size=UPLOAD_MAX_MB,
         help=INVOICE_UPLOAD_HELP,
+        label_visibility="visible",
     )
+    st.markdown("</div>", unsafe_allow_html=True)
 
-    preview = st.session_state.get("invoice_preview")
-    cached_result: ExtractionResult | None = st.session_state.get("invoice_result")
+    if cached_result:
+        force = render_invoice_rerun_controls(provider) or force
+    elif not uploaded:
+        render_invoice_idle_hint()
+        return
 
     if uploaded is None:
         if force and preview:
             file_name = str(preview["file_name"])
             file_type = str(preview.get("file_type") or "")
             data = preview["data"]
+        elif force:
+            st.warning("Сначала загрузите счёт в зону выше или повторите после успешного распознавания.")
+            render_result_editor(cached_result, preview)
+            return
         else:
-            render_invoice_idle_hint()
+            render_result_editor(cached_result, preview)
             return
     else:
         file_name = uploaded.name
@@ -756,6 +800,8 @@ def run_invoice_flow(provider: str, force: bool) -> None:
         ensure_upload_size(data, label="счёта")
     except ValueError as exc:
         st.error(str(exc))
+        if cached_result:
+            render_result_editor(cached_result, preview)
         return
 
     current_key = f"{file_hash(data)}:{provider}"
@@ -768,8 +814,11 @@ def run_invoice_flow(provider: str, force: bool) -> None:
                 st.session_state.invoice_preview = build_preview(file_name, file_type, data)
                 st.session_state.invoice_result = process_file(file_name, file_type, data, provider)
                 st.session_state.invoice_processing_key = current_key
+                st.session_state.invoice_last_provider = provider
             except Exception as exc:
                 st.error(format_user_error(exc))
+                if cached_result:
+                    render_result_editor(cached_result, preview)
                 return
 
     result: ExtractionResult | None = st.session_state.get("invoice_result")
@@ -861,12 +910,6 @@ with st.sidebar:
     provider = selected_provider()
     st.divider()
 
-    force_rerun = False
-    if mode == "Сканер счета":
-        force_rerun = st.button("Распознать заново", use_container_width=True)
-        if st.session_state.get("invoice_result"):
-            st.caption("Повторно обработать текущий файл с выбранным провайдером.")
-
     st.divider()
     render_service_health()
     st.divider()
@@ -876,6 +919,6 @@ with st.sidebar:
 
 
 if mode == "Сканер счета":
-    run_invoice_flow(provider, force_rerun)
+    run_invoice_flow(provider)
 else:
     render_reconciliation_tab(provider)
