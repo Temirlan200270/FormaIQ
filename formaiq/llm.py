@@ -20,7 +20,8 @@ SYSTEM_PROMPT = """You extract financial document data.
 Return only facts visible in the text. Do not calculate, infer, repair, or invent missing values.
 For line items, name must be the complete product or service name exactly as written; never abbreviate or truncate it.
 extracted_total must be the line total exactly as written.
-Use null for unknown header totals. Keep source_text as a short verbatim fragment of the source line."""
+Use null for unknown header totals. Keep source_text as a short verbatim fragment of the source line.
+Do not put amount in words (prose totals like "сто тысяч тенге") in notes; notes are only for extraction caveats."""
 
 LLM_TIMEOUT_SECONDS = 25.0
 LLM_MAX_RETRIES = 2

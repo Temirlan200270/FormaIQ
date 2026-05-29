@@ -189,7 +189,11 @@ def process_file(file_name: str, file_type: str, data: bytes, provider: str) -> 
     document, provider_used = extract_invoice(extracted.text, provider=provider)
 
     issues = validate_invoice(document)
-    processing_notes.extend(document.notes)
+    for note in document.notes:
+        lowered = note.lower()
+        if "запасной провайдер" in lowered or "fallback" in lowered:
+            processing_notes.append(note)
+
     return ExtractionResult(
         file_name=file_name,
         extraction_method=extracted.method,
@@ -569,6 +573,14 @@ def render_excel_merge_section(
     )
 
 
+def render_processing_notes(notes: list[str]) -> None:
+    if not notes:
+        return
+    with st.expander("Замечания обработки", expanded=False):
+        for note in notes:
+            st.caption(f"• {note}")
+
+
 def render_validation_summary(edited_document, edited_issues) -> None:
     rows_count = len(edited_document.items)
     total = sum((item.extracted_total for item in edited_document.items), Decimal("0"))
@@ -633,9 +645,7 @@ def render_result_editor(result: ExtractionResult, preview: dict[str, Any] | Non
 
         render_payment_total_block(edited_document)
         render_validation_summary(edited_document, edited_issues)
-
-        for note in result.processing_notes:
-            st.warning(note)
+        render_processing_notes(result.processing_notes)
 
         if edited_issues:
             st.caption("💡 Для сверки расхождений откройте вкладку 'Оригинал'.")
@@ -687,8 +697,12 @@ def render_technical_log(result: ExtractionResult | None) -> None:
         st.write(f"Извлечение: {result.extraction_method}")
         st.write(f"Качество текста: {result.text_quality}")
         st.write(f"Проблем математики: {len(result.issues)}")
+        if result.document.notes:
+            st.write("Заметки модели (из документа):")
+            for note in result.document.notes:
+                st.write(f"• {note}")
         if result.processing_notes:
-            st.write("Заметки обработки:")
+            st.write("Служебные замечания:")
             for note in result.processing_notes:
                 st.write(f"• {note}")
 
