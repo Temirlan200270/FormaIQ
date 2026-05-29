@@ -1,0 +1,41 @@
+# Секреты и локальная конфигурация
+.env
+.streamlit/secrets.toml
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.venv/
+venv/
+env/
+ENV/
+
+# Тесты и инструменты
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+*.egg-info/
+dist/
+build/
+
+# IDE и ОС
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Streamlit / логи
+.streamlit/cache/
+
+# Временные и пользовательские артефакты (не коммитить загруженные счета)
+*.log
+~$*.xlsx
+~$*.xlsm
