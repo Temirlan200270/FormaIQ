@@ -44,18 +44,12 @@ st.markdown(
     .block-container {padding-top: 2.8rem; padding-bottom: 1.4rem;}
     [data-testid="stMetricValue"] {font-size: 1.25rem;}
     [data-testid="stSidebar"] .stAlert {padding: 0.7rem 0.8rem;}
-    .empty-state {
-        margin-top: 7rem;
-        max-width: 760px;
+    [data-testid="stFileUploader"] {
+        width: 100%;
     }
-    .empty-state h1 {
-        font-size: 2rem;
-        margin-bottom: 0.5rem;
-    }
-    .empty-state p {
-        color: rgba(250, 250, 250, 0.68);
-        font-size: 1.05rem;
-        line-height: 1.6;
+    [data-testid="stFileUploaderDropzone"] {
+        min-height: 11rem;
+        padding: 1.25rem 1rem;
     }
     </style>
     """,
@@ -69,7 +63,17 @@ PROVIDER_LABELS = {
 }
 
 UPLOAD_MAX_BYTES = 15 * 1024 * 1024
+UPLOAD_MAX_MB = UPLOAD_MAX_BYTES // (1024 * 1024)
 MERGE_TEMPLATE_MAX_BYTES = 15 * 1024 * 1024
+
+INVOICE_UPLOAD_TYPES: list[str] = ["pdf", "png", "jpg", "jpeg", "webp", "tif", "tiff"]
+INVOICE_UPLOAD_HELP = (
+    f"PDF или изображение (PNG, JPG, WEBP, TIFF). До {UPLOAD_MAX_MB} МБ. "
+    "Можно перетащить файл в зону или нажать «Обзор файлов»."
+)
+MERGE_UPLOAD_HELP = (
+    f"Шаблон .xlsx или .xlsm до {UPLOAD_MAX_MB} МБ. Перетащите файл в зону или выберите через обзор."
+)
 
 
 def file_hash(data: bytes) -> str:
@@ -161,6 +165,20 @@ def render_zoomable_image(image: Image.Image, zoom_percent: int, height: int = 7
             />
         </div>
         """
+    )
+
+
+def render_invoice_idle_hint() -> None:
+    st.markdown(
+        """
+        <div style="margin-top: 1.5rem; max-width: 52rem; opacity: 0.85; line-height: 1.6;">
+            <p>
+                FormaIQ извлечёт табличную часть, покажет оригинал на вкладке «Оригинал»
+                и проверит математику каждой строки. Перетащите файл в зону выше или нажмите «Обзор файлов».
+            </p>
+        </div>
+        """,
+        unsafe_allow_html=True,
     )
 
 
@@ -415,9 +433,11 @@ def render_excel_merge_section(
     )
 
     target = st.file_uploader(
-        "Ваш Excel-файл",
+        "Перетащите Excel-шаблон сюда или нажмите «Обзор файлов»",
         type=["xlsx", "xlsm"],
         key="merge_target_upload",
+        max_upload_size=UPLOAD_MAX_MB,
+        help=MERGE_UPLOAD_HELP,
     )
     if not target:
         return
@@ -707,26 +727,37 @@ def render_technical_log(result: ExtractionResult | None) -> None:
                 st.write(f"• {note}")
 
 
-def run_invoice_flow(uploaded, provider: str, force: bool) -> None:
-    if not uploaded:
-        st.markdown(
-            """
-            <div class="empty-state">
-                <h1>Загрузите счет</h1>
-                <p>Выберите PDF или изображение в боковой панели. После загрузки FormaIQ автоматически распознает документ, покажет оригинал рядом с таблицей и проверит математику строк.</p>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-        return
+def run_invoice_flow(provider: str, force: bool) -> None:
+    uploaded = st.file_uploader(
+        "Перетащите PDF или изображение счёта сюда или нажмите «Обзор файлов»",
+        type=INVOICE_UPLOAD_TYPES,
+        key="main_invoice_uploader",
+        max_upload_size=UPLOAD_MAX_MB,
+        help=INVOICE_UPLOAD_HELP,
+    )
+
+    preview = st.session_state.get("invoice_preview")
+    cached_result: ExtractionResult | None = st.session_state.get("invoice_result")
+
+    if uploaded is None:
+        if force and preview:
+            file_name = str(preview["file_name"])
+            file_type = str(preview.get("file_type") or "")
+            data = preview["data"]
+        else:
+            render_invoice_idle_hint()
+            return
+    else:
+        file_name = uploaded.name
+        file_type = uploaded.type or ""
+        data = uploaded.getvalue()
 
     try:
-        ensure_upload_size(uploaded.getvalue(), label="счёта")
+        ensure_upload_size(data, label="счёта")
     except ValueError as exc:
         st.error(str(exc))
         return
 
-    data = uploaded.getvalue()
     current_key = f"{file_hash(data)}:{provider}"
 
     if force or st.session_state.get("invoice_processing_key") != current_key:
@@ -734,8 +765,8 @@ def run_invoice_flow(uploaded, provider: str, force: bool) -> None:
             try:
                 clear_editor_table_state()
                 clear_merge_target_state()
-                st.session_state.invoice_preview = build_preview(uploaded.name, uploaded.type or "", data)
-                st.session_state.invoice_result = process_file(uploaded.name, uploaded.type or "", data, provider)
+                st.session_state.invoice_preview = build_preview(file_name, file_type, data)
+                st.session_state.invoice_result = process_file(file_name, file_type, data, provider)
                 st.session_state.invoice_processing_key = current_key
             except Exception as exc:
                 st.error(format_user_error(exc))
@@ -749,8 +780,21 @@ def run_invoice_flow(uploaded, provider: str, force: bool) -> None:
 def render_reconciliation_tab(provider: str) -> None:
     st.subheader("Сверка отчетов")
     col1, col2 = st.columns(2)
-    first = col1.file_uploader("Первый отчет", type=["pdf", "png", "jpg", "jpeg", "webp", "tif", "tiff"], key="first_report")
-    second = col2.file_uploader("Второй отчет", type=["pdf", "png", "jpg", "jpeg", "webp", "tif", "tiff"], key="second_report")
+    report_help = f"До {UPLOAD_MAX_MB} МБ. Перетащите файл или выберите через обзор."
+    first = col1.file_uploader(
+        "Первый отчёт — перетащите или обзор",
+        type=INVOICE_UPLOAD_TYPES,
+        key="first_report",
+        max_upload_size=UPLOAD_MAX_MB,
+        help=report_help,
+    )
+    second = col2.file_uploader(
+        "Второй отчёт — перетащите или обзор",
+        type=INVOICE_UPLOAD_TYPES,
+        key="second_report",
+        max_upload_size=UPLOAD_MAX_MB,
+        help=report_help,
+    )
 
     tolerance = st.number_input("Допустимое расхождение", min_value=0.0, value=0.01, step=0.01, format="%.2f")
 
@@ -817,14 +861,11 @@ with st.sidebar:
     provider = selected_provider()
     st.divider()
 
-    uploaded_invoice = None
     force_rerun = False
     if mode == "Сканер счета":
-        uploaded_invoice = st.file_uploader(
-            "Загрузите счет",
-            type=["pdf", "png", "jpg", "jpeg", "webp", "tif", "tiff"],
-        )
         force_rerun = st.button("Распознать заново", use_container_width=True)
+        if st.session_state.get("invoice_result"):
+            st.caption("Повторно обработать текущий файл с выбранным провайдером.")
 
     st.divider()
     render_service_health()
@@ -835,6 +876,6 @@ with st.sidebar:
 
 
 if mode == "Сканер счета":
-    run_invoice_flow(uploaded_invoice, provider, force_rerun)
+    run_invoice_flow(provider, force_rerun)
 else:
     render_reconciliation_tab(provider)
